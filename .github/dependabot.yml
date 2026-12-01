@@ -1,0 +1,15 @@
+# Monthly check for new versions of the GitHub Actions used in .github/workflows/.
+# All updates arrive as one grouped PR to review. Python packages are left out on
+# purpose: a new pandas or geopandas can change computed results, so those are
+# upgraded by hand and checked against the audits.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

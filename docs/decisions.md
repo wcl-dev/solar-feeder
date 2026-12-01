@@ -119,6 +119,14 @@ spec 擔心可能沒有兩個以上的快照。實際找到：
 - **亮紅叉**：兩條路都失敗的來源寫進 `failed` 輸出；新增 `alert` job 在部署之後才失敗，所以檢查紀錄照常 commit、網站照常部署，只有整次執行標成失敗。不讓檢查步驟本身失敗，是因為那樣後面的 commit 與 PR 步驟都會被跳過。
 - **本機備援**：本機排程（原本 10/12 起暫停）改為每週一只跑 `--detect-only`：HEAD 比對 `snapshots.csv` 最新一版的 Last-Modified 與位元組數，不寫檔。比對基準不用 `http_state.json`，因為它只在直連成功時更新，S02 那筆還停在 04-27 版。偵測到變化時，由使用者決定在本機跑完整檢查並推上 main，審核 PR 照原流程由 workflow 開。
 - **取捨**：沒有改成在本機排程跑完整檢查，因為每週寫入的檢查紀錄會和 GitHub 的 commit 衝突；也沒有架自架 runner，因為存檔裡相鄰版本相隔約半年到一年（實際週期待向台電確認），偵測加人工補抓已足夠。使用者同意修改 CI。
+- **首次觸發**：11/30 兩條路都失敗（台電讀取逾時；Wayback 回 520、拒絕連線），alert 照設計亮紅叉；12/01 本機偵測確認台電仍是 10-30 版。11/16、11/23 GitHub 直連正常。
+
+## 2026-12-01 升級 GitHub Actions、開 Dependabot
+
+- **原因**：執行紀錄警告 checkout@v4、setup-uv@v5、configure-pages@v5、deploy-pages@v4、upload-pages-artifact@v3（內含 upload-artifact@v4）都是為已停用的 Node.js 20 寫的，目前被強制改用 Node.js 24 執行。還能跑，但不該等到壞掉。
+- **升級**：checkout v7、configure-pages v6、upload-pages-artifact v5、deploy-pages v5、setup-uv v10.4.0。逐版讀過不相容改動：checkout v6 改了憑證存放位置（同一個 job 內 `git push` 不受影響）；upload-pages-artifact v4 起不上傳點開頭的隱藏檔（`web/` 沒有）；setup-uv v6 不再自動啟用虛擬環境（我們只用 `uv sync`／`uv run`）、v9 預設不清快取、v10 只在我們沒用的事件關快取；setup-uv 從 v8 起不發布主版本標籤，所以寫完整版本號。
+- **Dependabot**：`.github/dependabot.yml` 每月檢查 Actions 新版，合成一個 PR 待審。Python 套件不納入：pandas、geopandas 升版可能改變計算結果，由人決定時機並對照審計報告。
+- 使用者同意修改 CI。
 
 ## v0 範圍與後續
 
