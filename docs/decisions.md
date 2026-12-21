@@ -128,6 +128,13 @@ spec 擔心可能沒有兩個以上的快照。實際找到：
 - **Dependabot**：`.github/dependabot.yml` 每月檢查 Actions 新版，合成一個 PR 待審。Python 套件不納入：pandas、geopandas 升版可能改變計算結果，由人決定時機並對照審計報告。
 - 使用者同意修改 CI。
 
+## 2026-12-21 台電重新打包同一份資料：記為 repacked，不算新版
+
+- **現況**：12/21 本機偵測到 S01 的 Last-Modified 變成 2026-12-18、大小 7,013,281 B（原為 6,429,259 B），但完整檢查停在「same file_date, different content」。逐檔比對後，69 個檔案解壓後的 SHA-256 與 10-30 版完全相同，唯一差別是新檔拿掉了 `001/` 資料夾、重新壓縮。資料沒有更新。
+- **處理**：新 ZIP 的 file_date 已有存檔時，先逐檔比對內容。全部相同就在 `checks.csv` 記 `repacked`（snapshot_id 指向既有那版、sha256 記台電這次的 ZIP），不存檔、不請 Wayback、不開審核 PR，並把這次的 ETag／Last-Modified／位元組數寫進 `http_state.json`，下次直連會拿到 304。內容不同時照舊停下，不覆蓋。
+- **偵測**：`--detect-only` 多一個比對條件：與 `http_state.json` 的 Last-Modified 和位元組數相同也算沒變。這只是第二個條件，`http_state.json` 落後時比不中，仍會比 `snapshots.csv`，所以 11-14 不用它當基準的理由不受影響。
+- **沒做的事**：新 ZIP 本身沒有另外存進 `data/raw`，因為內容與既有那版相同，只是包裝不同。
+
 ## v0 範圍與後續
 
 **v0 已完成**：S02 存檔（3 版）＋S01／S12／S04 存檔、座標驗證、饋線現況地圖、鄉鎮組成表、饋線清單、區處等待資訊列、引用功能、方法頁、程式產生的審計報告。

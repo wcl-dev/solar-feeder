@@ -12,6 +12,13 @@ listed in data/manifests/published.json (see src/ingest/approve.py).
 The CSVs carry no content date. `file_date` is the newest modification time of
 the members inside the ZIP — the best available proxy, labelled as such.
 
+Taipower sometimes re-zips the same files (2026-12-18: new Last-Modified, size and
+SHA-256, but all 69 files identical; only the 001/ folder was dropped). A new ZIP
+whose file_date is already archived is compared file by file: identical contents
+are logged as "repacked" in checks.csv (no new snapshot, no Wayback save, no PR)
+and its headers go into http_state.json so --detect-only stops flagging it.
+Different contents under the same file_date still stop the run.
+
 Usage:
   uv run python src/ingest/fetch_snapshots.py            # scheduled check
   uv run python src/ingest/fetch_snapshots.py --force    # ignore schedules and conditional requests
@@ -194,8 +201,19 @@ def write_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
         w.writerows(rows)
 
 
+def member_hashes(blob: bytes) -> dict[str, str]:
+    """SHA-256 of each file inside a ZIP, keyed by file name without folders."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        return {i.filename.rsplit("/", 1)[-1]: hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist() if not i.is_dir()}
+
+
 def store(source_id: str, origin: str, fetch_url: str, blob: bytes, headers: dict, wayback_ts: str = "") -> dict:
-    """Write blob to data/raw (read-only, never overwritten) and return its manifest row."""
+    """Write blob to data/raw (read-only, never overwritten) and return its manifest row.
+
+    If a different ZIP with the same file_date is already archived but every file
+    inside is identical (Taipower re-zipped the same data, e.g. 2026-12-18 dropped
+    the 001/ folder), nothing is written and the row carries repack_of=<archived
+    sha256>: same data, not a new snapshot."""
     src = SOURCES[source_id]
     sha = hashlib.sha256(blob).hexdigest()
     if "file_date" in src:
@@ -208,9 +226,13 @@ def store(source_id: str, origin: str, fetch_url: str, blob: bytes, headers: dic
     out_dir = RAW / source_id / file_date
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / src["file"]
+    repack_of = ""
     if path.exists():
-        if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-            sys.exit(f"refusing to overwrite {path}: same file_date, different content")
+        archived = path.read_bytes()
+        if hashlib.sha256(archived).hexdigest() != sha:
+            if not members or member_hashes(archived) != member_hashes(blob):
+                sys.exit(f"refusing to overwrite {path}: same file_date, different content")
+            repack_of = hashlib.sha256(archived).hexdigest()
     else:
         path.write_bytes(blob)
         path.chmod(0o444)
@@ -232,6 +254,7 @@ def store(source_id: str, origin: str, fetch_url: str, blob: bytes, headers: dic
         "sha256": sha,
         "bytes": len(blob),
         "archive_path": str(path.relative_to(ROOT)),
+        "repack_of": repack_of,
     }
 
 
@@ -255,6 +278,7 @@ def wayback_save(url: str) -> dict:
 def detect() -> None:
     """HEAD each archived source and compare with the newest archived snapshot. Writes nothing."""
     manifest = read_csv(MANIFEST)
+    state = json.loads(HTTP_STATE.read_text()) if HTTP_STATE.exists() else {}
     for sid, src in SOURCES.items():
         if src["mode"] != "archive":
             continue
@@ -268,8 +292,16 @@ def detect() -> None:
         lm = headers.get("Last-Modified", "")
         lm_iso = parsedate_to_datetime(lm).strftime("%Y-%m-%dT%H:%M:%SZ") if lm else ""
         size = headers.get("Content-Length", "")
+        # A file the full check already saw as a re-zip of archived data is in
+        # http_state, not in snapshots.csv. http_state is only a second match:
+        # it can lag (updated on direct fetches only), so it never decides "changed".
+        seen = state.get(sid, {})
+        seen_lm = parsedate_to_datetime(seen["last_modified"]).strftime("%Y-%m-%dT%H:%M:%SZ") if seen.get("last_modified") else ""
         if latest and lm_iso and lm_iso == latest["http_last_modified"] and size == latest["bytes"]:
             print(f"same      {latest['snapshot_id']} (Last-Modified {lm_iso}, {int(size):,} B)")
+        elif lm_iso and lm_iso == seen_lm and size and size == seen.get("bytes"):
+            print(f"same      {seen['snapshot_id']} (Last-Modified {lm_iso}, {int(size):,} B; "
+                  f"a re-zip of the archived files, checked earlier)")
         else:
             had = f"{latest['snapshot_id']} ({latest['http_last_modified'] or '?'}, {latest['bytes']} B)" if latest else "nothing"
             print(f"CHANGED   {sid}: Taipower now serves Last-Modified {lm_iso or '?'}, {size or '?'} B; "
@@ -361,6 +393,16 @@ def main() -> None:
         origin = "publisher_live" if via == "direct" else "wayback_relay"
         fetch_url = src["url"] if via == "direct" else f"https://web.archive.org/web/{relay_ts}id_/{src['url']}"
         rec = store(sid, origin, fetch_url, blob, headers, relay_ts)
+        if rec["repack_of"]:  # same data in a new ZIP: log it, archive nothing, open no PR
+            kept = manifest[rec["repack_of"]]["snapshot_id"]
+            print(f"repacked  {kept}: Taipower re-zipped the same files "
+                  f"(Last-Modified {rec['http_last_modified'] or '?'}, {rec['bytes']:,} B; via {via})")
+            checks.append({"checked_at": rec["retrieved_at"], "source_id": sid, "result": "repacked",
+                           "sha256": rec["sha256"], "snapshot_id": kept, "via": via})
+            if via == "direct":
+                state[sid] = {"etag": headers.get("ETag", ""), "last_modified": headers.get("Last-Modified", ""),
+                              "bytes": str(rec["bytes"]), "sha256": rec["sha256"], "snapshot_id": kept}
+            continue
         is_new = rec["sha256"] not in manifest
         if is_new:
             manifest[rec["sha256"]] = rec
@@ -376,7 +418,8 @@ def main() -> None:
                        "sha256": rec["sha256"], "snapshot_id": manifest[rec["sha256"]]["snapshot_id"], "via": via})
         if via == "direct":  # Wayback responses carry no Taipower ETag
             state[sid] = {"etag": headers.get("ETag", ""), "last_modified": headers.get("Last-Modified", ""),
-                          "sha256": rec["sha256"], "snapshot_id": manifest[rec["sha256"]]["snapshot_id"]}
+                          "bytes": str(rec["bytes"]), "sha256": rec["sha256"],
+                          "snapshot_id": manifest[rec["sha256"]]["snapshot_id"]}
 
     # Backfill from Wayback, once per capture.
     have = {(r["source_id"], r["wayback_timestamp"]) for r in manifest.values()}
@@ -387,7 +430,7 @@ def main() -> None:
             url = f"https://web.archive.org/web/{ts}id_/{SOURCES[sid]['url']}"
             _, blob, headers = http_get(url)
             rec = store(sid, "wayback", url, blob, headers, ts)
-            if rec["sha256"] not in manifest:
+            if not rec["repack_of"] and rec["sha256"] not in manifest:
                 manifest[rec["sha256"]] = rec
                 print(f"archived  {rec['snapshot_id']} (wayback {ts})")
 
